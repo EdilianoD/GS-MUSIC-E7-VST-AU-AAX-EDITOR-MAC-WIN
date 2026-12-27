@@ -90,7 +90,30 @@ struct Look : LookAndFeel_V4 {
 
 constexpr int ox = 10, oy = 100;
 
-struct Proc : AudioProcessor {
+struct Proc : AudioProcessor, Timer {
+    // parametros (uno por perilla) para Live, salida MIDI y MIDI learn
+    std::array<AudioParameterInt*, 128> par {}; std::array<int, 128> last {};
+    std::array<std::atomic<int>, 128> ccMap; std::atomic<int> learnCc { -1 };
+    std::unique_ptr<MidiOutput> out; bool triedOut = false;
+    std::function<void(int, int)> onParam; std::function<int()> onChannel;
+    void addPar(int cc, const char* name) {
+        if (cc < 0 || par[(size_t) cc] != nullptr) return;
+        addParameter(par[(size_t) cc] = new AudioParameterInt(ParameterID { "cc" + String(cc), 1 }, String(name) + " (CC " + String(cc) + ")", 0, 127, 0));
+    }
+    void timerCallback() override {
+        if (! out && ! triedOut && outId.isNotEmpty()) { triedOut = true; out = MidiOutput::openDevice(outId); }
+        for (int cc = 0; cc < 128; ++cc) { auto* q = par[(size_t) cc]; if (q == nullptr || q->get() == last[(size_t) cc]) continue;
+            int val = last[(size_t) cc] = q->get();
+            if (out) out->sendMessageNow(MidiMessage::controllerEvent(onChannel ? onChannel() : channel, cc, val));
+            if (onParam) onParam(cc, val); }
+    }
+    void learn(const MidiMessage& m) {
+        if (! m.isController()) return;
+        int src = m.getControllerNumber(), target = learnCc.exchange(-1);
+        if (target >= 0) { for (auto& x : ccMap) if (x == target) x = -1; ccMap[(size_t) src] = target; }
+        int to = ccMap[(size_t) src];
+        if (to >= 0 && par[(size_t) to] != nullptr) par[(size_t) to]->setValueNotifyingHost(m.getControllerValue() / 127.0f);
+    }
     String inId, outId; int channel = 1;
     std::vector<uint8> mem = std::vector<uint8>(memSize, 0), cfg = std::vector<uint8>(16, 0);
     std::bitset<memSize / 16> have; bool haveCfg = false;
@@ -102,11 +125,15 @@ struct Proc : AudioProcessor {
         else if (m.isController() && m.getControllerNumber() == 64) sustain = m.getControllerValue() >= 64;
         else if (m.isAllNotesOff() || m.isAllSoundOff()) { held[0] = 0; held[1] = 0; sustain = false; }
     }
-    Proc() : AudioProcessor(BusesProperties().withInput("In", AudioChannelSet::stereo()).withOutput("Out", AudioChannelSet::stereo())) {}
+    Proc() : AudioProcessor(BusesProperties().withInput("In", AudioChannelSet::stereo()).withOutput("Out", AudioChannelSet::stereo())) {
+        for (auto& x : ccMap) x = -1;
+        for (auto& c : ctl) { addPar(c.cc, c.a); addPar(c.cc2, c.b); }
+        startTimerHz(50);
+    }
     const String getName() const override { return "E7 Editor"; }
     void prepareToPlay(double, int) override {}
     void releaseResources() override {}
-    void processBlock(AudioBuffer<float>&, MidiBuffer& b) override { for (const auto meta : b) if (meta.numBytes <= 3) midi(meta.getMessage()); }
+    void processBlock(AudioBuffer<float>&, MidiBuffer& b) override { for (const auto meta : b) if (meta.numBytes <= 3) { auto m = meta.getMessage(); midi(m); learn(m); } }
     double getTailLengthSeconds() const override { return 0; }
     bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
@@ -117,21 +144,39 @@ struct Proc : AudioProcessor {
     void setCurrentProgram(int) override {}
     const String getProgramName(int) override { return {}; }
     void changeProgramName(int, const String&) override {}
-    void getStateInformation(MemoryBlock& m) override { MemoryOutputStream(m, false).writeText(inId + "\n" + outId + "\n" + String(channel) + "\n" + Base64::toBase64(mem.data(), mem.size()) + "\n" + String(have.to_string()), false, false, nullptr); }
+    void getStateInformation(MemoryBlock& m) override { MemoryOutputStream(m, false).writeText(inId + "\n" + outId + "\n" + String(channel) + "\n" + Base64::toBase64(mem.data(), mem.size()) + "\n" + String(have.to_string()) + "\n" + mapText(), false, false, nullptr); }
     void setStateInformation(const void* d, int n) override {
         auto a = StringArray::fromLines(String::fromUTF8((const char*) d, n)); inId = a[0]; outId = a[1]; channel = jlimit(1, 16, a[2].getIntValue());
         MemoryOutputStream o;
         if (a[4].length() == (int) have.size() && a[4].containsOnly("01") && Base64::convertFromBase64(o, a[3]) && o.getDataSize() == mem.size()) {
-            std::memcpy(mem.data(), o.getData(), mem.size()); have = std::bitset<memSize / 16>(a[4].toStdString()); } }
+            std::memcpy(mem.data(), o.getData(), mem.size()); have = std::bitset<memSize / 16>(a[4].toStdString()); }
+        auto t = StringArray::fromTokens(a[5], ",", "");
+        if (t.size() == 128) for (int i = 0; i < 128; ++i) ccMap[(size_t) i] = jlimit(-1, 127, t[i].getIntValue()); }
+    String mapText() const { StringArray t; for (auto& x : ccMap) t.add(String(x.load())); return t.joinIntoString(","); }
+};
+
+struct Encoder : Component {
+    std::function<void(int)> step; int ref = 0, pos = 0; float wheel = 0;
+    void turn(int d) { pos += d; repaint(); if (step) step(d); }
+    void mouseDown(const MouseEvent&) override { ref = 0; }
+    void mouseDrag(const MouseEvent& e) override { int now = (e.getDistanceFromDragStartX() - e.getDistanceFromDragStartY()) / 10;
+        if (now != ref) { int d = now - ref; ref = now; turn(d); } }
+    void mouseWheelMove(const MouseEvent&, const MouseWheelDetails& w) override { wheel += w.deltaY;
+        if (std::abs(wheel) >= 0.1f) { turn(wheel > 0 ? 1 : -1); wheel = 0; } }
+    void paint(Graphics& g) override {
+        auto r = getLocalBounds().toFloat().reduced(4); auto c = r.getCentre();
+        g.setColour(Colour(0xff2e2e32)); g.fillEllipse(r); g.setColour(Colour(0xff8d8d92)); g.drawEllipse(r, 1.5f);
+        g.setColour(Colours::white); auto dot = c.getPointOnCircumference(r.getWidth() * 0.32f, pos * 0.4f);
+        g.fillEllipse(dot.x - 3, dot.y - 3, 6, 6); }
 };
 
 struct Editor : AudioProcessorEditor, MidiInputCallback, Thread, Timer {
     std::array<int, 7> voice { -1, -1, -1, -1, -1, -1, -1 }; std::array<bool, 7> lamp {}; int nextVoice = 0;
-    Look look; Proc& p; std::unique_ptr<MidiInput> in; std::unique_ptr<MidiOutput> out;
+    Look look; Proc& p; std::unique_ptr<MidiInput> in; std::unique_ptr<MidiOutput>& out = p.out;
     ComboBox inBox, outBox, chBox, dumpBox; Label status, title;
     TextButton dump {"LEER DEL E7"}, save {"GUARDAR .SYX"}, load {"ABRIR .SYX"}, restore {"ENVIAR AL E7"};
     TextButton presetMode {"PRESET"}, multiMode {"MULTI"};
-    OwnedArray<TextButton> slots, num, sws, keys; Component pad; OwnedArray<Slider> knobs; TextButton shiftB {"Shift"}, bankB {"Bank/Save"}; Label oled;
+    OwnedArray<TextButton> slots, num, sws, keys; Component pad; OwnedArray<Slider> knobs; Encoder enc; TextButton shiftB {"Shift"}, bankB {"Bank/Save"}; Label oled;
     std::array<uint8, 128> v {}; std::bitset<128> known; bool autoRead = false, pending = false; std::atomic<int> otherSize { 0 }; bool shift = false; String typed; bool entering = false;
     Array<MidiDeviceInfo> ins = MidiInput::getAvailableDevices(), outs = MidiOutput::getAvailableDevices();
     std::unique_ptr<FileChooser> chooser;
@@ -153,7 +198,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread, Timer {
         dump.onClick = [this] { startDump(); }; save.onClick = [this] { saveFile(); }; load.onClick = [this] { loadFile(); }; restore.onClick = [this] { confirmRestore(); };
         for (auto& c : ctl) {
             auto* k = knobs.add(new Slider(Slider::RotaryHorizontalVerticalDrag, Slider::NoTextBox)); addAndMakeVisible(k);
-            k->setRange(0, 127, 1); k->setLookAndFeel(&look); k->setBounds(box((float) c.x, (float) c.y, 60, 60));
+            k->setRange(0, 127, 1); k->setLookAndFeel(&look); k->addMouseListener(this, false); k->setBounds(box((float) c.x, (float) c.y, 60, 60));
             if (c.cc == 74 || c.cc == 7) k->setBounds(box((float) c.x, (float) c.y, 82, 82));
             k->onValueChange = [this, k, &c] { bool alt = shift && c.cc2 >= 0; control(alt ? c.cc2 : c.cc, (int) k->getValue());
                 say(out ? String(alt ? c.b : c.a) + ": " + String((int) k->getValue()) + "  (canal " + String(channelNow()) + ")" : String("SIN SALIDA MIDI: no se envia nada")); };
@@ -181,9 +226,12 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread, Timer {
         }
         inBox.setBounds(10, 8, 280, 40); outBox.setBounds(300, 8, 280, 40); chBox.setBounds(590, 8, 110, 40); status.setBounds(710, 8, 260, 40); title.setBounds(970, 8, 320, 40);
         dumpBox.setBounds(10, 54, 280, 40); dump.setBounds(300, 54, 190, 40); save.setBounds(500, 54, 190, 40); load.setBounds(700, 54, 190, 40); restore.setBounds(900, 54, 190, 40);
+        addAndMakeVisible(enc); enc.setBounds(1110, 48, 50, 50); enc.step = [this](int d) { stepPreset(d); };
+        p.onChannel = [this] { return channelNow(); };
+        p.onParam = [this](int cc, int val) { v[(size_t) cc] = (uint8) val; known.set((size_t) cc); update(); };
         setSize(1300, 660); open(); refresh(); startTimerHz(30);
     }
-    ~Editor() override { stopTimer(); for (auto* k : knobs) k->setLookAndFeel(nullptr); for (auto* a : { &num, &sws }) for (auto* b : *a) b->setLookAndFeel(nullptr); shiftB.setLookAndFeel(nullptr); bankB.setLookAndFeel(nullptr); in.reset(); signalThreadShouldExit(); got.signal(); stopThread(2000); }
+    ~Editor() override { p.onParam = nullptr; p.onChannel = nullptr; stopTimer(); for (auto* k : knobs) k->setLookAndFeel(nullptr); for (auto* a : { &num, &sws }) for (auto* b : *a) b->setLookAndFeel(nullptr); shiftB.setLookAndFeel(nullptr); bankB.setLookAndFeel(nullptr); in.reset(); signalThreadShouldExit(); got.signal(); stopThread(2000); }
 
     // ---- luces de voces (7): simula el reparto a partir de las notas ----
     void timerCallback() override {
@@ -203,6 +251,37 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread, Timer {
 
     // ---- teclado numerico: tocar la pantalla y marcar banco, sub y preset ----
     void mouseUp(const MouseEvent& e) override { if (e.eventComponent == &oled) showPad(! pad.isVisible()); }
+    int knobCc(Component* c) const {
+        for (int i = 0; i < knobs.size(); ++i) if (knobs[i] == c) return shift && ctl[i].cc2 >= 0 ? ctl[i].cc2 : ctl[i].cc;
+        return -1;
+    }
+    void mouseDown(const MouseEvent& e) override {
+        int cc = knobCc(e.eventComponent); if (cc < 0 || ! e.mods.isPopupMenu()) return;
+        PopupMenu m; m.addItem(1, "MIDI Learn"); m.addItem(2, "Borrar asignacion");
+        Component::SafePointer<Editor> safe(this);
+        m.showMenuAsync(PopupMenu::Options().withParentComponent(this), [safe, cc](int r) {
+            if (safe == nullptr) return;
+            if (r == 1) { safe->p.learnCc = cc; safe->say("Move un control MIDI..."); }
+            if (r == 2) { safe->p.learnCc = -1; for (auto& x : safe->p.ccMap) if (x == cc) x = -1; safe->say("Asignacion borrada"); } });
+    }
+    void mouseDoubleClick(const MouseEvent& e) override {
+        int cc = knobCc(e.eventComponent); if (cc < 0 || e.mods.isPopupMenu()) return;
+        auto* aw = new AlertWindow("Valor", "0 a 127", MessageBoxIconType::NoIcon);
+        aw->addTextEditor("v", known[(size_t) cc] ? String((int) v[(size_t) cc]) : String());
+        aw->getTextEditor("v")->setInputRestrictions(3, "0123456789");
+        aw->addButton("OK", 1, KeyPress(KeyPress::returnKey)); aw->addButton("Cancelar", 0, KeyPress(KeyPress::escapeKey));
+        addAndMakeVisible(aw); aw->centreWithSize(aw->getWidth(), aw->getHeight());
+        Component::SafePointer<Editor> safe(this);
+        aw->enterModalState(true, ModalCallbackFunction::create([safe, aw, cc](int ok) {
+            auto t = aw->getTextEditorContents("v");
+            if (ok && safe != nullptr && t.isNotEmpty()) { safe->control(cc, jlimit(0, 127, t.getIntValue())); safe->update(); } }), true);
+        aw->getTextEditor("v")->grabKeyboardFocus(); aw->getTextEditor("v")->selectAll();
+    }
+    // encoder sin fin: recorre todos los presets (o multis)
+    void stepPreset(int d) {
+        int n = multi ? 128 : 512, i = (index() + d % n + n) % n;
+        bank = i / 64; sub = (i / 8) % 8; slot = i % 8; select();
+    }
     void showPad(bool on) {
         entering = on; typed.clear(); pad.setVisible(on);
         if (on) { pad.toFront(false); grabKeyboardFocus(); say("Marca 3 numeros (1 a 8)"); showTyped(); } else refresh();
@@ -213,9 +292,9 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread, Timer {
     }
     void erase() { typed = typed.dropLastCharacters(1); showTyped(); }
     bool keyPressed(const KeyPress& k) override {
-        if (! entering) return false;
         int c = (int) k.getTextCharacter(), code = k.getKeyCode();
         for (int d = 1; d <= 8; ++d) if (c == '0' + d || code == KeyPress::numberPad0 + d) { number(d - 1); return true; }
+        if (! entering) return false;
         if (code == KeyPress::backspaceKey) { erase(); return true; }
         if (code == KeyPress::escapeKey) { showPad(false); return true; }
         return false;
@@ -329,7 +408,8 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread, Timer {
     }
 
     // ---- interfaz ----
-    void control(int cc, int value) { v[(size_t) cc] = (uint8) value; known.set((size_t) cc); if (out) out->sendMessageNow(MidiMessage::controllerEvent(channelNow(), cc, value)); }
+    void control(int cc, int value) { v[(size_t) cc] = (uint8) value; known.set((size_t) cc); if (out) out->sendMessageNow(MidiMessage::controllerEvent(channelNow(), cc, value));
+        if (auto* q = p.par[(size_t) cc]) { p.last[(size_t) cc] = value; q->beginChangeGesture(); q->setValueNotifyingHost(value / 127.0f); q->endChangeGesture(); } }
     void toggle(int i) {
         auto& s = sw[i]; bool alt = shift && s.cc2 >= 0; int cc = alt ? s.cc2 : s.cc, x = v[(size_t) cc], n = x;
         if (i < 2) n = alt ? ((x / 16 + 1) % 6) * 16 + 8 : ((jmin(x / 16, 4) + 1) % 5) * 16 + 8;
