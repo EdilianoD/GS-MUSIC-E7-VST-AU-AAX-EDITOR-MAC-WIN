@@ -268,6 +268,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread, Timer {
                 MessageManager::callAsync([safe, msg] { if (safe) { safe->say(msg); safe->refreshNames(); } }); }
         }
         MessageManager::callAsync([safe, result] { if (safe) { safe->say(result); safe->refresh();
+            if (safe->wantCfg) { safe->wantCfg = false; safe->stopThread(500); if (result == "Listo") safe->showConfig(); }
             if (safe->pending) { safe->pending = false; safe->stopThread(500); safe->select(); } } });
     }
     void handleIncomingMidiMessage(MidiInput*, const MidiMessage& m) override {
@@ -346,9 +347,40 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread, Timer {
             if (i < 4 && multi) part = i;
             else if (i == 5) { multi = true; bank %= 2; select(); return; }
             else if (i == 6) { multi = false; select(); return; }
-            else say("Esta funcion esta en el menu del e7");
+            else if (i == 4 || i == 7) { refresh(); repaint(); openConfig(); return; }
             refresh(); repaint(); return; }
         slot = i; select();
+    }
+    // ---- configuracion global (lo que la documentacion MIDI del e7 permite leer y escribir) ----
+    bool wantCfg = false;
+    void openConfig() {
+        if (! ready()) return;
+        jobs.clear(); jobs.push_back(cfgAddr); writing = false; autoRead = false; wantCfg = true;
+        say("Leyendo configuracion..."); startThread();
+    }
+    void showConfig() {
+        auto* aw = new AlertWindow("Configuracion del e7", "MPE no se puede leer: elegilo antes de enviar.", MessageBoxIconType::NoIcon);
+        StringArray rx, tx, num8, num16;
+        for (int i = 1; i <= 16; ++i) rx.add(String(i));
+        tx = rx; rx.add("Omni"); tx.add("Apagado");
+        for (int i = 0; i < 16; ++i) { if (i < 8) num8.add(String(i)); num16.add(String(i)); }
+        const char* ids[] = { "rx", "tx", "filter", "thru", "clock", "mpe" };
+        const char* names[] = { "Canal de recepcion", "Canal de transmision", "Filtro MIDI (0-7)", "Soft Thru (0-15)", "Clock", "MPE" };
+        const StringArray items[] = { rx, tx, num8, num16, { "MIDI", "USB" }, { "Desactivado", "Activado" } };
+        for (int i = 0; i < 6; ++i) { aw->addComboBox(ids[i], items[i], names[i]);
+            aw->getComboBoxComponent(ids[i])->setSelectedItemIndex(i < 5 ? jmin((int) p.cfg[(size_t) i], items[i].size() - 1) : 0); }
+        aw->addButton("Enviar al e7", 1); aw->addButton("Cancelar", 0);
+        addAndMakeVisible(aw); aw->centreWithSize(aw->getWidth(), aw->getHeight());
+        Component::SafePointer<Editor> safe(this);
+        aw->enterModalState(true, ModalCallbackFunction::create([safe, aw](int ok) {
+            if (! ok || safe == nullptr || ! safe->ready()) return;
+            const char* k[] = { "rx", "tx", "filter", "thru", "clock", "mpe" };
+            std::vector<uint8> d { 0, 0x21, 0x62, 1, 0x10, 0x0D };
+            for (int i = 0; i < 6; ++i) d.push_back((uint8) aw->getComboBoxComponent(k[i])->getSelectedItemIndex());
+            d.push_back(0); safe->send(d);
+            for (int i = 0; i < 5; ++i) safe->p.cfg[(size_t) i] = d[(size_t) (6 + i)];
+            if (d[6] < 16) safe->chBox.setSelectedId(d[6] + 1);
+            safe->say("Configuracion enviada"); }), true);
     }
     void select() {
         known.reset();
