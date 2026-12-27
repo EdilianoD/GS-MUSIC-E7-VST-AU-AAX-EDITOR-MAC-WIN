@@ -65,7 +65,7 @@ static int Y(float py) { return roundToInt(100 + (py - 22) * 1.38f); }
 static Rectangle<int> box(float cx, float cy, int w, int h) { return { X(cx) - w / 2, Y(cy) - h / 2, w, h }; }
 
 struct Look : LookAndFeel_V4 {
-    void drawRotarySlider(Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider&) override {
+    void drawRotarySlider(Graphics& g, int x, int y, int w, int h, float pos, float a0, float a1, Slider& s) override {
         auto c = Point<float>(x + w * 0.5f, y + h * 0.5f); float R = jmin(w, h) * 0.5f, r = R * 0.76f;
         g.setColour(Colours::white.withAlpha(0.75f));
         for (int i = 0; i <= 10; ++i) { float a = a0 + (a1 - a0) * i / 10; g.drawLine({ c.getPointOnCircumference(R * 0.86f, a), c.getPointOnCircumference(R, a) }, 1.0f); }
@@ -77,7 +77,9 @@ struct Look : LookAndFeel_V4 {
         float k = r * 0.7f;
         g.setGradientFill({ Colour(0xff2e2e32), c.x, c.y - k, Colour(0xff161618), c.x, c.y + k, false }); g.fillEllipse(c.x - k, c.y - k, k * 2, k * 2);
         g.setColour(Colour(0xff8d8d92)); g.drawEllipse(c.x - k, c.y - k, k * 2, k * 2, 0.8f);
-        g.setColour(Colours::white); g.drawLine({ c.getPointOnCircumference(r * 0.25f, a), c.getPointOnCircumference(r * 0.95f, a) }, 2.6f); }
+        g.setColour(Colours::white); g.drawLine({ c.getPointOnCircumference(r * 0.68f, a), c.getPointOnCircumference(r * 0.98f, a) }, 2.8f);
+        g.setFont(FontOptions(12.0f, Font::bold));
+        g.drawText(s.getProperties()["ok"] ? String((int) s.getValue()) : String("--"), Rectangle<float>(c.x - 16, c.y - 8, 32, 16), Justification::centred, false); }
     void drawButtonBackground(Graphics& g, Button& b, const Colour& col, bool over, bool down) override {
         if (col != Colours::black) { LookAndFeel_V4::drawButtonBackground(g, b, col, over, down); return; }
         auto r = b.getLocalBounds().toFloat().reduced(1);
@@ -118,7 +120,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
     TextButton dump {"LEER DEL E7"}, save {"GUARDAR .SYX"}, load {"ABRIR .SYX"}, restore {"ENVIAR AL E7"};
     TextButton presetMode {"PRESET"}, multiMode {"MULTI"};
     OwnedArray<TextButton> slots, num, sws; OwnedArray<Slider> knobs; TextButton shiftB {"Shift"}, bankB {"Bank/Save"}; Label oled;
-    std::array<uint8, 128> v {}; bool shift = false; String typed; bool entering = false;
+    std::array<uint8, 128> v {}; std::bitset<128> known; bool autoRead = false, pending = false; std::atomic<int> otherSize { 0 }; bool shift = false; String typed; bool entering = false;
     Array<MidiDeviceInfo> ins = MidiInput::getAvailableDevices(), outs = MidiOutput::getAvailableDevices();
     std::unique_ptr<FileChooser> chooser;
     bool multi = false, writing = false; int bank = 0, sub = 0, slot = 0, part = 0, tab = 0;
@@ -152,7 +154,8 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         addAndMakeVisible(shiftB); shiftB.setBounds(box(265, 338, 31, 40)); shiftB.onClick = [this] { shift = ! shift; refresh(); repaint(); };
         addAndMakeVisible(bankB); bankB.setButtonText(""); shiftB.setButtonText(""); bankB.setBounds(box(290, 338, 31, 40));
         bankB.onClick = [this] { if (shift) { say("Guarda desde el panel del e7"); return; } entering = true; typed.clear(); say("Banco: toca 3 numeros"); };
-        addAndMakeVisible(oled); oled.setBounds(box(455, 196, 70, 44)); oled.setJustificationType(Justification::centred); oled.setMinimumHorizontalScale(0.6f);
+        addAndMakeVisible(oled); oled.setBounds(536, 304, 80, 76); oled.setFont(FontOptions(13.0f, Font::bold)); oled.setBorderSize({ 1, 2, 1, 2 });
+        oled.addMouseListener(this, false); oled.setMouseCursor(MouseCursor::PointingHandCursor); oled.setJustificationType(Justification::centred); oled.setMinimumHorizontalScale(0.6f);
         oled.setColour(Label::backgroundColourId, Colours::black); oled.setColour(Label::textColourId, Colour(0xffcfefff));
         for (auto* a : { &slots, &num }) for (auto* b : *a) b->setColour(TextButton::buttonOnColourId, Colour(0xffc2571a));
         for (auto* a : { &num, &sws }) for (auto* b : *a) { b->setLookAndFeel(&look); b->setColour(TextButton::buttonColourId, Colours::black); b->setColour(TextButton::buttonOnColourId, Colours::black); }
@@ -162,6 +165,20 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         setSize(1300, 660); open(); refresh();
     }
     ~Editor() override { for (auto* k : knobs) k->setLookAndFeel(nullptr); for (auto* a : { &num, &sws }) for (auto* b : *a) b->setLookAndFeel(nullptr); shiftB.setLookAndFeel(nullptr); bankB.setLookAndFeel(nullptr); in.reset(); signalThreadShouldExit(); got.signal(); stopThread(2000); }
+
+    void mouseUp(const MouseEvent& e) override {
+        if (e.eventComponent != &oled) return;
+        PopupMenu menu;
+        for (int b = 0; b < (multi ? 2 : 8); ++b) { PopupMenu bm;
+            for (int s = 0; s < 8; ++s) { PopupMenu sm;
+                for (int n = 0; n < 8; ++n) { int i = b * 64 + s * 8 + n;
+                    sm.addItem(i + 1, String(b + 1) + "." + String(s + 1) + "." + String(n + 1) + "  " + nameAt(base(i)), true, i == index()); }
+                bm.addSubMenu(String(b + 1) + "." + String(s + 1), sm); }
+            menu.addSubMenu("Banco " + String(b + 1), bm); }
+        Component::SafePointer<Editor> safe(this);
+        menu.showMenuAsync(PopupMenu::Options().withTargetComponent(oled), [safe](int id) { if (safe && id > 0) {
+            --id; safe->bank = id / 64; safe->sub = (id / 8) % 8; safe->slot = id % 8; safe->select(); } });
+    }
 
     void open() {
         if (isThreadRunning()) return;
@@ -196,9 +213,10 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
     void run() override {
         Component::SafePointer<Editor> safe(this);
         size_t n = 0; String result = "Listo";
+        otherSize = 0;
         for (int addr : jobs) {
             if (threadShouldExit()) return;
-            if (! exchange(writing ? writeBlock(addr) : message(0x0E, addr))) { result = "El e7 no responde (bloque " + String((int) n) + ")"; break; }
+            if (! exchange(writing ? writeBlock(addr) : message(0x0E, addr))) { result = otherSize > 0 ? "Llega SysEx de " + String(otherSize.load()) + " bytes, no el del e7" : "No llega nada del e7 (bloque " + String((int) n) + ")"; break; }
             if (writing) { auto sent = writeBlock(addr);
                 if (! std::equal(reply.begin(), reply.end(), sent.begin() + 9)) { result = "Error de verificacion"; break; } }
             else { const ScopedLock l(lock);
@@ -208,20 +226,22 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
             if (++n % 64 == 0) { auto msg = String((int) (100 * n / jobs.size())) + " %";
                 MessageManager::callAsync([safe, msg] { if (safe) { safe->say(msg); safe->refreshNames(); } }); }
         }
-        MessageManager::callAsync([safe, result] { if (safe) { safe->say(result); safe->refresh(); } });
+        MessageManager::callAsync([safe, result] { if (safe) { safe->say(result); safe->refresh();
+            if (safe->pending) { safe->pending = false; safe->stopThread(500); safe->select(); } } });
     }
     void handleIncomingMidiMessage(MidiInput*, const MidiMessage& m) override {
-        if (m.isSysEx()) { const ScopedLock l(lock); reply.assign(m.getSysExData(), m.getSysExData() + m.getSysExDataSize()); got.signal(); return; }
+        if (m.isSysEx()) { if (m.getSysExDataSize() != 32) { otherSize = m.getSysExDataSize(); return; } // eco u otro equipo: seguir esperando
+            const ScopedLock l(lock); reply.assign(m.getSysExData(), m.getSysExData() + m.getSysExDataSize()); got.signal(); return; }
         if (! m.isController()) return;
         Component::SafePointer<Editor> safe(this); int cc = m.getControllerNumber(), v = m.getControllerValue(), ch = m.getChannel();
         MessageManager::callAsync([safe, cc, v, ch] { if (safe && ch == safe->channelNow())
-            { safe->v[(size_t) cc] = (uint8) v; safe->update(); } });
+            { safe->v[(size_t) cc] = (uint8) v; safe->known.set((size_t) cc); safe->update(); } });
     }
     void add(int from, int len) { for (int a = from; a < from + len; a += 16) jobs.push_back(a); }
     bool ready() { if (isThreadRunning()) { say("Espera a que termine"); return false; } if (! in || ! out) { say("Elegi los puertos MIDI"); return false; } return true; }
     void startDump() {
         if (! ready()) return;
-        jobs.clear(); writing = false; int s = dumpBox.getSelectedId(), size = multi ? 512 : 128;
+        jobs.clear(); writing = false; autoRead = false; int s = dumpBox.getSelectedId(), size = multi ? 512 : 128;
         if (s == 1) add(base(index()), size);
         if (s == 2) add(base(bank * 64), 64 * size);
         if (s == 3 || s == 5) add(0, 0x10000);
@@ -236,7 +256,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         AlertWindow::showOkCancelBox(MessageBoxIconType::WarningIcon, "Enviar al e7",
             "Se sobrescriben en el e7 todas las memorias cargadas en el editor (incluso las bloqueadas). Haz un respaldo antes.", "Enviar", "Cancelar", this,
             ModalCallbackFunction::create([safe](int ok) { if (ok && safe && safe->ready()) {
-                safe->jobs.clear(); safe->writing = true;
+                safe->jobs.clear(); safe->writing = true; safe->autoRead = false;
                 for (int a = 0; a < memSize; a += 16) if (safe->p.have[(size_t) a / 16]) safe->jobs.push_back(a);
                 safe->say("Enviando..."); safe->startThread(); } }));
     }
@@ -256,7 +276,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         chooser = std::make_unique<FileChooser>("Abrir", File(), "*.syx");
         chooser->launchAsync(FileBrowserComponent::openMode | FileBrowserComponent::canSelectFiles, [this](const FileChooser& c) {
             MemoryBlock m; if (! c.getResult().loadFileAsData(m)) return;
-            auto* d = (const uint8*) m.getData(); int count = 0; p.have.reset();
+            auto* d = (const uint8*) m.getData(); int count = 0; p.have.reset(); known.reset();
             for (size_t i = 0; i + 43 <= m.getSize(); ++i) if (d[i] == 0xF0 && d[i + 2] == 0x21 && d[i + 3] == 0x62 && d[i + 6] == 0x0F && d[i + 42] == 0xF7) {
                 int a = d[i + 7] | (d[i + 8] << 7) | (d[i + 9] << 14);
                 if (a < 0 || a > memSize - 16 || a % 16) continue;
@@ -266,7 +286,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
     }
 
     // ---- interfaz ----
-    void control(int cc, int value) { v[(size_t) cc] = (uint8) value; if (out) out->sendMessageNow(MidiMessage::controllerEvent(channelNow(), cc, value)); }
+    void control(int cc, int value) { v[(size_t) cc] = (uint8) value; known.set((size_t) cc); if (out) out->sendMessageNow(MidiMessage::controllerEvent(channelNow(), cc, value)); }
     void toggle(int i) {
         auto& s = sw[i]; bool alt = shift && s.cc2 >= 0; int cc = alt ? s.cc2 : s.cc, x = v[(size_t) cc], n = x;
         if (i < 2) n = alt ? ((x / 16 + 1) % 6) * 16 + 8 : ((jmin(x / 16, 4) + 1) % 5) * 16 + 8;
@@ -289,12 +309,15 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         slot = i; select();
     }
     void select() {
-        if (out && ! isThreadRunning()) { int i = index();
+        known.reset();
+        const bool busy = isThreadRunning();
+        if (busy && autoRead) pending = true;
+        if (out && (! busy || autoRead)) { int i = index();
             out->sendMessageNow(MidiMessage::controllerEvent(p.channel, 0, multi ? 1 : 0));
             out->sendMessageNow(MidiMessage::controllerEvent(p.channel, 32, multi ? 0 : i / 128));
             out->sendMessageNow(MidiMessage::programChange(p.channel, i % 128)); }
         refresh(); repaint();
-        if (in && out && ! isThreadRunning()) { jobs.clear(); writing = false;
+        if (in && out && ! busy) { jobs.clear(); writing = false; autoRead = true;
             for (int s = 0; s < 8; ++s) { int a = base(bank * 64 + sub * 8 + s); if (! p.have[(size_t) a / 16]) add(a, 32); }
             add(base(index()), multi ? 512 : 128); startThread(); }
     }
@@ -307,12 +330,13 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         title.setText(head + "  " + nameAt(base(index())), dontSendNotification);
     }
     void update() {
-        for (int i = 0; i < numElementsInArray(ctl); ++i) knobs[i]->setValue(v[(size_t) (shift && ctl[i].cc2 >= 0 ? ctl[i].cc2 : ctl[i].cc)], dontSendNotification);
+        for (int i = 0; i < numElementsInArray(ctl); ++i) { auto cc = (size_t) (shift && ctl[i].cc2 >= 0 ? ctl[i].cc2 : ctl[i].cc);
+            knobs[i]->getProperties().set("ok", (bool) known[cc]); knobs[i]->setValue(v[cc], dontSendNotification); knobs[i]->repaint(); }
         repaint();
     }
     void refresh() {
         refreshNames(); shiftB.setToggleState(shift, dontSendNotification);
-        auto load = [this](int cc, int byte) { if (cc < 0 || byte < 0) return; int a = partBase() + byte; if (p.have[(size_t) a / 16]) v[(size_t) cc] = (uint8) (p.mem[(size_t) a] & 127); };
+        auto load = [this](int cc, int byte) { if (cc < 0 || byte < 0) return; int a = partBase() + byte; if (p.have[(size_t) a / 16]) { v[(size_t) cc] = (uint8) (p.mem[(size_t) a] & 127); known.set((size_t) cc); } };
         for (auto& c : ctl) { load(c.cc, c.byte); load(c.cc2, c.byte2); }
         for (auto& c : sw) { load(c.cc, c.byte); load(c.cc2, c.byte2); }
         update();
