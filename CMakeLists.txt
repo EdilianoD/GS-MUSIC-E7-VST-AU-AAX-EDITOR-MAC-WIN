@@ -7,7 +7,7 @@ include(FetchContent)
 FetchContent_Declare(JUCE GIT_REPOSITORY https://github.com/juce-framework/JUCE.git GIT_TAG 8.0.4 GIT_SHALLOW TRUE)
 FetchContent_MakeAvailable(JUCE)
 juce_add_plugin(E7Editor PRODUCT_NAME "E7 Editor" COMPANY_NAME "E7Editor" BUNDLE_ID com.e7editor.plugin
-  PLUGIN_MANUFACTURER_CODE E7ed PLUGIN_CODE E7p1 FORMATS VST3 AU AAX AU_MAIN_TYPE kAudioUnitType_Effect)
+  PLUGIN_MANUFACTURER_CODE E7ed PLUGIN_CODE E7p1 NEEDS_MIDI_INPUT TRUE FORMATS VST3 AU AAX AU_MAIN_TYPE kAudioUnitType_Effect)
 target_sources(E7Editor PRIVATE Plugin.cpp)
 target_compile_definitions(E7Editor PUBLIC JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_VST3_CAN_REPLACE_VST2=0 JUCE_MODAL_LOOPS_PERMITTED=0)
 target_link_libraries(E7Editor PRIVATE juce::juce_audio_utils PUBLIC juce::juce_recommended_config_flags)

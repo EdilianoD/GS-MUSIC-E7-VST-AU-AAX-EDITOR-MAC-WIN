@@ -94,13 +94,21 @@ struct Proc : AudioProcessor {
     String inId, outId; int channel = 1;
     std::vector<uint8> mem = std::vector<uint8>(memSize, 0), cfg = std::vector<uint8>(16, 0);
     std::bitset<memSize / 16> have; bool haveCfg = false;
+    // notas sonando, para las luces de VOICES (llegan de la pista del DAW o de la entrada MIDI)
+    std::atomic<uint64> held[2] {}, struck[2] {}; std::atomic<bool> sustain { false };
+    void midi(const MidiMessage& m) {
+        if (m.isNoteOnOrOff()) { int n = m.getNoteNumber(); auto bit = (uint64) 1 << (n & 63);
+            if (m.isNoteOn()) { held[n >> 6] |= bit; struck[n >> 6] |= bit; } else held[n >> 6] &= ~bit; }
+        else if (m.isController() && m.getControllerNumber() == 64) sustain = m.getControllerValue() >= 64;
+        else if (m.isAllNotesOff() || m.isAllSoundOff()) { held[0] = 0; held[1] = 0; sustain = false; }
+    }
     Proc() : AudioProcessor(BusesProperties().withInput("In", AudioChannelSet::stereo()).withOutput("Out", AudioChannelSet::stereo())) {}
     const String getName() const override { return "E7 Editor"; }
     void prepareToPlay(double, int) override {}
     void releaseResources() override {}
-    void processBlock(AudioBuffer<float>&, MidiBuffer&) override {}
+    void processBlock(AudioBuffer<float>&, MidiBuffer& b) override { for (const auto meta : b) if (meta.numBytes <= 3) midi(meta.getMessage()); }
     double getTailLengthSeconds() const override { return 0; }
-    bool acceptsMidi() const override { return false; }
+    bool acceptsMidi() const override { return true; }
     bool producesMidi() const override { return false; }
     bool hasEditor() const override { return true; }
     AudioProcessorEditor* createEditor() override;
@@ -109,17 +117,21 @@ struct Proc : AudioProcessor {
     void setCurrentProgram(int) override {}
     const String getProgramName(int) override { return {}; }
     void changeProgramName(int, const String&) override {}
-    void getStateInformation(MemoryBlock& m) override { MemoryOutputStream(m, false).writeText(inId + "\n" + outId + "\n" + String(channel), false, false, nullptr); }
+    void getStateInformation(MemoryBlock& m) override { MemoryOutputStream(m, false).writeText(inId + "\n" + outId + "\n" + String(channel) + "\n" + Base64::toBase64(mem.data(), mem.size()) + "\n" + String(have.to_string()), false, false, nullptr); }
     void setStateInformation(const void* d, int n) override {
-        auto a = StringArray::fromLines(String::fromUTF8((const char*) d, n)); inId = a[0]; outId = a[1]; channel = jlimit(1, 16, a[2].getIntValue()); }
+        auto a = StringArray::fromLines(String::fromUTF8((const char*) d, n)); inId = a[0]; outId = a[1]; channel = jlimit(1, 16, a[2].getIntValue());
+        MemoryOutputStream o;
+        if (a[4].length() == (int) have.size() && a[4].containsOnly("01") && Base64::convertFromBase64(o, a[3]) && o.getDataSize() == mem.size()) {
+            std::memcpy(mem.data(), o.getData(), mem.size()); have = std::bitset<memSize / 16>(a[4].toStdString()); } }
 };
 
-struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
+struct Editor : AudioProcessorEditor, MidiInputCallback, Thread, Timer {
+    std::array<int, 7> voice { -1, -1, -1, -1, -1, -1, -1 }; std::array<bool, 7> lamp {}; int nextVoice = 0;
     Look look; Proc& p; std::unique_ptr<MidiInput> in; std::unique_ptr<MidiOutput> out;
     ComboBox inBox, outBox, chBox, dumpBox; Label status, title;
     TextButton dump {"LEER DEL E7"}, save {"GUARDAR .SYX"}, load {"ABRIR .SYX"}, restore {"ENVIAR AL E7"};
     TextButton presetMode {"PRESET"}, multiMode {"MULTI"};
-    OwnedArray<TextButton> slots, num, sws; OwnedArray<Slider> knobs; TextButton shiftB {"Shift"}, bankB {"Bank/Save"}; Label oled;
+    OwnedArray<TextButton> slots, num, sws, keys; Component pad; OwnedArray<Slider> knobs; TextButton shiftB {"Shift"}, bankB {"Bank/Save"}; Label oled;
     std::array<uint8, 128> v {}; std::bitset<128> known; bool autoRead = false, pending = false; std::atomic<int> otherSize { 0 }; bool shift = false; String typed; bool entering = false;
     Array<MidiDeviceInfo> ins = MidiInput::getAvailableDevices(), outs = MidiOutput::getAvailableDevices();
     std::unique_ptr<FileChooser> chooser;
@@ -153,31 +165,60 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         }
         addAndMakeVisible(shiftB); shiftB.setBounds(box(265, 338, 31, 40)); shiftB.onClick = [this] { shift = ! shift; refresh(); repaint(); };
         addAndMakeVisible(bankB); bankB.setButtonText(""); shiftB.setButtonText(""); bankB.setBounds(box(290, 338, 31, 40));
-        bankB.onClick = [this] { if (shift) { say("Guarda desde el panel del e7"); return; } entering = true; typed.clear(); say("Banco: toca 3 numeros"); };
+        bankB.onClick = [this] { if (shift) { say("Guarda desde el panel del e7"); return; } showPad(true); };
         addAndMakeVisible(oled); oled.setBounds(536, 304, 80, 76); oled.setFont(FontOptions(13.0f, Font::bold)); oled.setBorderSize({ 1, 2, 1, 2 });
         oled.addMouseListener(this, false); oled.setMouseCursor(MouseCursor::PointingHandCursor); oled.setJustificationType(Justification::centred); oled.setMinimumHorizontalScale(0.6f);
         oled.setColour(Label::backgroundColourId, Colours::black); oled.setColour(Label::textColourId, Colour(0xffcfefff));
         for (auto* a : { &slots, &num }) for (auto* b : *a) b->setColour(TextButton::buttonOnColourId, Colour(0xffc2571a));
         for (auto* a : { &num, &sws }) for (auto* b : *a) { b->setLookAndFeel(&look); b->setColour(TextButton::buttonColourId, Colours::black); b->setColour(TextButton::buttonOnColourId, Colours::black); }
         for (auto* b : { &shiftB, &bankB }) { b->setLookAndFeel(&look); b->setColour(TextButton::buttonColourId, Colours::black); b->setColour(TextButton::buttonOnColourId, Colours::black); }
+        addChildComponent(pad); pad.setBounds(624, 200, 180, 236); setWantsKeyboardFocus(true);
+        for (int i = 0; i < 10; ++i) { // 1-8, borrar y cerrar
+            auto* k = keys.add(new TextButton(i < 8 ? String(i + 1) : String(i == 8 ? "Borrar" : "Cerrar"))); pad.addAndMakeVisible(k);
+            k->setBounds(i < 8 ? Rectangle<int>((i % 3) * 60, (i / 3) * 59, 58, 57) : Rectangle<int>(i == 8 ? 120 : 0, i == 8 ? 118 : 177, i == 8 ? 58 : 178, 57));
+            k->setWantsKeyboardFocus(false); k->setColour(TextButton::buttonColourId, Colour(0xff2c2c33));
+            k->onClick = [this, i] { if (i < 8) number(i); else if (i == 8) erase(); else showPad(false); };
+        }
         inBox.setBounds(10, 8, 280, 40); outBox.setBounds(300, 8, 280, 40); chBox.setBounds(590, 8, 110, 40); status.setBounds(710, 8, 260, 40); title.setBounds(970, 8, 320, 40);
         dumpBox.setBounds(10, 54, 280, 40); dump.setBounds(300, 54, 190, 40); save.setBounds(500, 54, 190, 40); load.setBounds(700, 54, 190, 40); restore.setBounds(900, 54, 190, 40);
-        setSize(1300, 660); open(); refresh();
+        setSize(1300, 660); open(); refresh(); startTimerHz(30);
     }
-    ~Editor() override { for (auto* k : knobs) k->setLookAndFeel(nullptr); for (auto* a : { &num, &sws }) for (auto* b : *a) b->setLookAndFeel(nullptr); shiftB.setLookAndFeel(nullptr); bankB.setLookAndFeel(nullptr); in.reset(); signalThreadShouldExit(); got.signal(); stopThread(2000); }
+    ~Editor() override { stopTimer(); for (auto* k : knobs) k->setLookAndFeel(nullptr); for (auto* a : { &num, &sws }) for (auto* b : *a) b->setLookAndFeel(nullptr); shiftB.setLookAndFeel(nullptr); bankB.setLookAndFeel(nullptr); in.reset(); signalThreadShouldExit(); got.signal(); stopThread(2000); }
 
-    void mouseUp(const MouseEvent& e) override {
-        if (e.eventComponent != &oled) return;
-        PopupMenu menu;
-        for (int b = 0; b < (multi ? 2 : 8); ++b) { PopupMenu bm;
-            for (int s = 0; s < 8; ++s) { PopupMenu sm;
-                for (int n = 0; n < 8; ++n) { int i = b * 64 + s * 8 + n;
-                    sm.addItem(i + 1, String(b + 1) + "." + String(s + 1) + "." + String(n + 1) + "  " + nameAt(base(i)), true, i == index()); }
-                bm.addSubMenu(String(b + 1) + "." + String(s + 1), sm); }
-            menu.addSubMenu("Banco " + String(b + 1), bm); }
-        Component::SafePointer<Editor> safe(this);
-        menu.showMenuAsync(PopupMenu::Options().withTargetComponent(oled), [safe](int id) { if (safe && id > 0) {
-            --id; safe->bank = id / 64; safe->sub = (id / 8) % 8; safe->slot = id % 8; safe->select(); } });
+    // ---- luces de voces (7): simula el reparto a partir de las notas ----
+    void timerCallback() override {
+        uint64 on[2], hit[2];
+        for (int i = 0; i < 2; ++i) { hit[i] = p.struck[i].exchange(0); on[i] = p.held[i].load() | hit[i]; }
+        auto playing = [&on](int n) { return (on[n >> 6] >> (n & 63)) & 1; };
+        std::array<bool, 7> now {};
+        for (int k = 0; k < 7; ++k) if (voice[(size_t) k] >= 0 && ! playing(voice[(size_t) k]) && ! p.sustain) voice[(size_t) k] = -1;
+        for (int n = 0; n < 128; ++n) if (playing(n) && std::find(voice.begin(), voice.end(), n) == voice.end()) {
+            int k = 0; while (k < 7 && voice[(size_t) ((nextVoice + k) % 7)] >= 0) ++k;
+            int use = (nextVoice + (k < 7 ? k : 0)) % 7; voice[(size_t) use] = n; nextVoice = (use + 1) % 7; }
+        bool any = false; for (int k = 0; k < 7; ++k) { now[(size_t) k] = voice[(size_t) k] >= 0; any = any || now[(size_t) k]; }
+        int mode = v[116]; // 16-47 mono, 48-79 unison
+        if (mode >= 48 && mode < 80) now.fill(any); else if (mode >= 16 && mode < 48) { now.fill(false); now[0] = any; }
+        if (now != lamp) { lamp = now; repaint(); }
+    }
+
+    // ---- teclado numerico: tocar la pantalla y marcar banco, sub y preset ----
+    void mouseUp(const MouseEvent& e) override { if (e.eventComponent == &oled) showPad(! pad.isVisible()); }
+    void showPad(bool on) {
+        entering = on; typed.clear(); pad.setVisible(on);
+        if (on) { pad.toFront(false); grabKeyboardFocus(); say("Marca 3 numeros (1 a 8)"); showTyped(); } else refresh();
+    }
+    void showTyped() {
+        String t; for (int i = 0; i < 3; ++i) t << (i ? "." : "") << (i < typed.length() ? typed.substring(i, i + 1) : String("_"));
+        oled.setText(String(multi ? "MULTI" : "PRESET") + "\n" + t, dontSendNotification);
+    }
+    void erase() { typed = typed.dropLastCharacters(1); showTyped(); }
+    bool keyPressed(const KeyPress& k) override {
+        if (! entering) return false;
+        int c = (int) k.getTextCharacter(), code = k.getKeyCode();
+        for (int d = 1; d <= 8; ++d) if (c == '0' + d || code == KeyPress::numberPad0 + d) { number(d - 1); return true; }
+        if (code == KeyPress::backspaceKey) { erase(); return true; }
+        if (code == KeyPress::escapeKey) { showPad(false); return true; }
+        return false;
     }
 
     void open() {
@@ -232,6 +273,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
     void handleIncomingMidiMessage(MidiInput*, const MidiMessage& m) override {
         if (m.isSysEx()) { if (m.getSysExDataSize() != 32) { otherSize = m.getSysExDataSize(); return; } // eco u otro equipo: seguir esperando
             const ScopedLock l(lock); reply.assign(m.getSysExData(), m.getSysExData() + m.getSysExDataSize()); got.signal(); return; }
+        p.midi(m);
         if (! m.isController()) return;
         Component::SafePointer<Editor> safe(this); int cc = m.getControllerNumber(), v = m.getControllerValue(), ch = m.getChannel();
         MessageManager::callAsync([safe, cc, v, ch] { if (safe && ch == safe->channelNow())
@@ -298,7 +340,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         control(cc, n); update();
     }
     void number(int i) {
-        if (entering) { typed << (i + 1); say("Banco " + typed); if (typed.length() == 3) { entering = false;
+        if (entering) { typed << (i + 1); say("Banco " + typed); showTyped(); if (typed.length() == 3) { entering = false; pad.setVisible(false);
                 bank = (typed[0] - '1') % (multi ? 2 : 8); sub = typed[1] - '1'; slot = typed[2] - '1'; select(); } return; }
         if (shift) { shift = false;
             if (i < 4 && multi) part = i;
@@ -326,7 +368,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         String addr = String(bank + 1) + "." + String(sub + 1) + ".";
         for (int s = 0; s < 8; ++s) { slots[s]->setButtonText(addr + String(s + 1) + "\n" + nameAt(base(bank * 64 + sub * 8 + s))); slots[s]->setToggleState(s == slot, dontSendNotification); num[s]->setToggleState(s == slot, dontSendNotification); }
         auto head = String(multi ? "MULTI " : "PRESET ") + addr + String(slot + 1) + (multi ? "  P" + String(part + 1) : String());
-        oled.setText(head + "\n" + nameAt(base(index())), dontSendNotification);
+        if (entering) showTyped(); else oled.setText(head + "\n" + nameAt(base(index())), dontSendNotification);
         title.setText(head + "  " + nameAt(base(index())), dontSendNotification);
     }
     void update() {
@@ -336,7 +378,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
     }
     void refresh() {
         refreshNames(); shiftB.setToggleState(shift, dontSendNotification);
-        auto load = [this](int cc, int byte) { if (cc < 0 || byte < 0) return; int a = partBase() + byte; if (p.have[(size_t) a / 16]) { v[(size_t) cc] = (uint8) (p.mem[(size_t) a] & 127); known.set((size_t) cc); } };
+        auto load = [this](int cc, int byte) { if (cc < 0 || byte < 0) return; int a = (byte >= 115 && byte <= 124 ? base(index()) : partBase()) + byte; if (p.have[(size_t) a / 16]) { v[(size_t) cc] = (uint8) (p.mem[(size_t) a] & 127); known.set((size_t) cc); } };
         for (auto& c : ctl) { load(c.cc, c.byte); load(c.cc2, c.byte2); }
         for (auto& c : sw) { load(c.cc, c.byte); load(c.cc2, c.byte2); }
         update();
@@ -381,7 +423,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         const char* under[] = { "P1", "P2", "P3", "P4", "Menu", "Multi", "Panel", "Config" }; const int nx[] = { 325,350,374,398,421,444,466,489 };
         for (int i = 0; i < 8; ++i) { led(g, (float) nx[i], 318, i == slot); g.setFont(FontOptions(i < 4 ? 10.5f : 9.0f, Font::bold)); tag(g, under[i], X((float) nx[i]), Y(353) + (i == 5 || i == 7 ? 12 : 0), true, shift); g.setColour(Colours::white); g.drawText(String(i + 1), X((float) nx[i]) - 18, Y(318) - 6, 10, 12, Justification::centred); }
         led(g, 265, 318, shift); tag(g, "Shift", X(265), Y(353), true, shift); tag(g, "Bank", X(290), Y(353), false, false);
-        for (int i = 0; i < 7; ++i) led(g, 859.0f + i * 10, 158, false);
+        for (int i = 0; i < 7; ++i) led(g, 859.0f + i * 10, 158, lamp[(size_t) i]);
         g.setColour(Colours::white); g.setFont(FontOptions(30.0f, Font::bold)); g.drawText("e7", X(858), Y(318), 110, 40, Justification::centred);
     }
 };
