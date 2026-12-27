@@ -142,7 +142,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
             k->setRange(0, 127, 1); k->setLookAndFeel(&look); k->setBounds(box((float) c.x, (float) c.y, 60, 60));
             if (c.cc == 74 || c.cc == 7) k->setBounds(box((float) c.x, (float) c.y, 82, 82));
             k->onValueChange = [this, k, &c] { bool alt = shift && c.cc2 >= 0; control(alt ? c.cc2 : c.cc, (int) k->getValue());
-                say(String(alt ? c.b : c.a) + ": " + String((int) k->getValue())); };
+                say(out ? String(alt ? c.b : c.a) + ": " + String((int) k->getValue()) + "  (canal " + String(channelNow()) + ")" : String("SIN SALIDA MIDI: no se envia nada")); };
         }
         for (int i = 0; i < 8; ++i) {
             auto* b = sws.add(new TextButton()); addAndMakeVisible(b); b->setBounds(box((float) sw[i].x, (float) sw[i].y, 36, 36)); b->onClick = [this, i] { toggle(i); };
@@ -168,7 +168,7 @@ struct Editor : AudioProcessorEditor, MidiInputCallback, Thread {
         in.reset(); out.reset(); int i = inBox.getSelectedId() - 1, o = outBox.getSelectedId() - 1;
         if (i >= 0) { p.inId = ins[i].identifier; in = MidiInput::openDevice(p.inId, this); if (in) in->start(); }
         if (o >= 0) { p.outId = outs[o].identifier; out = MidiOutput::openDevice(p.outId); }
-        say(in && out ? "Puertos abiertos" : "Elegi los puertos MIDI");
+        say(i < 0 || o < 0 ? "Elegi los puertos MIDI" : ! out ? "SALIDA OCUPADA: cerrala en el DAW" : ! in ? "ENTRADA OCUPADA: cerrala en el DAW" : "Puertos abiertos");
     }
     void say(const String& s) { status.setText(s, dontSendNotification); }
     int index() const { return bank * 64 + sub * 8 + slot; }
